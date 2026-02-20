@@ -80,7 +80,7 @@ def job_timeline(job_id: str) -> dict:
 
 
 @app.get("/api/v1/jobs/{job_id}/map")
-def job_map(job_id: str, time_index: int = Query(ge=0)) -> dict:
+def job_map(job_id: str, time_index: int = Query(ge=0), format: str = Query(default="indexes")) -> dict:
     rec = job_store.get(job_id)
     if not rec:
         raise HTTPException(status_code=404, detail="job not found")
@@ -93,6 +93,26 @@ def job_map(job_id: str, time_index: int = Query(ge=0)) -> dict:
 
     grid = rec.result["grid"]
     frame = frames[time_index]
+    if format not in {"indexes", "geojson"}:
+        raise HTTPException(status_code=400, detail="format must be 'indexes' or 'geojson'")
+
+    payload = {
+        "job_id": rec.job_id,
+        "time_index": time_index,
+        "timestamp_utc": frame["timestamp_utc"],
+        "overlay_style": {"fill": "#d11f1f", "fill_opacity": 0.45, "stroke": "#d11f1f"},
+        "terrain_mode": TERRAIN_MODE,
+        "orbit_mode": rec.result.get("orbit_mode", ORBIT_MODE),
+        "grid": grid,
+        "sat": frame["sat"],
+        "visible_cells": len(frame["visible_indexes"]),
+        "encoding": format,
+    }
+
+    if format == "indexes":
+        payload["visible_indexes"] = frame["visible_indexes"]
+        return payload
+
     cols = grid["cols"]
     features = []
     grid_spec = GridSpec(
@@ -117,18 +137,8 @@ def job_map(job_id: str, time_index: int = Query(ge=0)) -> dict:
             }
         )
 
-    return {
-        "job_id": rec.job_id,
-        "time_index": time_index,
-        "timestamp_utc": frame["timestamp_utc"],
-        "overlay_style": {"fill": "#d11f1f", "fill_opacity": 0.45, "stroke": "#d11f1f"},
-        "terrain_mode": TERRAIN_MODE,
-        "orbit_mode": rec.result.get("orbit_mode", ORBIT_MODE),
-        "grid": grid,
-        "sat": frame["sat"],
-        "los_polygons_geojson": {"type": "FeatureCollection", "features": features},
-        "visible_cells": len(frame["visible_indexes"]),
-    }
+    payload["los_polygons_geojson"] = {"type": "FeatureCollection", "features": features}
+    return payload
 
 
 @app.get("/api/v1/jobs/{job_id}/probe")

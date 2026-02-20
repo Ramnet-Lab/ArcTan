@@ -5,6 +5,8 @@ const state = {
   geoLayer: null,
   trackLayer: null,
   satMarker: null,
+  maskCanvas: null,
+  currentMask: null,
 };
 
 const map = L.map("map").setView([39.7392, -104.9903], 8);
@@ -14,6 +16,62 @@ L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
 }).addTo(map);
 
 const observerMarker = L.marker([39.7392, -104.9903], { draggable: true }).addTo(map);
+
+function initMaskCanvas() {
+  const canvas = document.createElement("canvas");
+  canvas.style.position = "absolute";
+  canvas.style.top = "0";
+  canvas.style.left = "0";
+  canvas.style.pointerEvents = "none";
+  canvas.style.zIndex = "350";
+  map.getPanes().overlayPane.appendChild(canvas);
+  state.maskCanvas = canvas;
+  resizeMaskCanvas();
+}
+
+function resizeMaskCanvas() {
+  if (!state.maskCanvas) return;
+  const size = map.getSize();
+  state.maskCanvas.width = size.x;
+  state.maskCanvas.height = size.y;
+  redrawMaskCanvas();
+}
+
+function redrawMaskCanvas() {
+  if (!state.maskCanvas) return;
+  const ctx = state.maskCanvas.getContext("2d");
+  ctx.clearRect(0, 0, state.maskCanvas.width, state.maskCanvas.height);
+  if (!state.currentMask) return;
+
+  const grid = state.currentMask.grid;
+  const cols = grid.cols;
+  ctx.fillStyle = "rgba(209, 31, 31, 0.45)";
+  for (const idx of state.currentMask.visibleIndexes) {
+    const row = Math.floor(idx / cols);
+    const col = idx % cols;
+    const minLat = grid.min_lat + row * grid.lat_step;
+    const maxLat = minLat + grid.lat_step;
+    const minLon = grid.min_lon + col * grid.lon_step;
+    const maxLon = minLon + grid.lon_step;
+
+    const pTopLeft = map.latLngToContainerPoint([maxLat, minLon]);
+    const pBottomRight = map.latLngToContainerPoint([minLat, maxLon]);
+    const width = pBottomRight.x - pTopLeft.x;
+    const height = pBottomRight.y - pTopLeft.y;
+    if (width <= 0 || height <= 0) continue;
+    ctx.fillRect(pTopLeft.x, pTopLeft.y, width, height);
+  }
+}
+
+map.on("move zoom", () => {
+  redrawMaskCanvas();
+});
+
+map.on("resize", () => {
+  resizeMaskCanvas();
+});
+
+initMaskCanvas();
 
 function setObserverLocation(lat, lon, panMap = false) {
   document.getElementById("obs-lat").value = lat.toFixed(6);
@@ -188,20 +246,32 @@ async function loadTimeline(jobId) {
 
 async function loadMapFrame(timeIndex) {
   if (!state.jobId) return;
-  const res = await fetch(`/api/v1/jobs/${state.jobId}/map?time_index=${timeIndex}`);
+  const res = await fetch(`/api/v1/jobs/${state.jobId}/map?time_index=${timeIndex}&format=indexes`);
   const data = await res.json();
 
-  if (state.geoLayer) {
-    map.removeLayer(state.geoLayer);
+  if (data.encoding === "indexes") {
+    state.currentMask = {
+      grid: data.grid,
+      visibleIndexes: data.visible_indexes || [],
+    };
+    redrawMaskCanvas();
+    if (state.geoLayer) {
+      map.removeLayer(state.geoLayer);
+      state.geoLayer = null;
+    }
+  } else {
+    if (state.geoLayer) {
+      map.removeLayer(state.geoLayer);
+    }
+    state.geoLayer = L.geoJSON(data.los_polygons_geojson, {
+      style: {
+        color: data.overlay_style.stroke,
+        weight: 0,
+        fillColor: data.overlay_style.fill,
+        fillOpacity: data.overlay_style.fill_opacity,
+      },
+    }).addTo(map);
   }
-  state.geoLayer = L.geoJSON(data.los_polygons_geojson, {
-    style: {
-      color: data.overlay_style.stroke,
-      weight: 0,
-      fillColor: data.overlay_style.fill,
-      fillOpacity: data.overlay_style.fill_opacity,
-    },
-  }).addTo(map);
 
   if (!state.satMarker) {
     state.satMarker = L.circleMarker([data.sat.lat, data.sat.lon], {

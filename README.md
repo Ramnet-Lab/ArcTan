@@ -30,7 +30,7 @@ uvicorn app.main:app --reload
 - `POST /api/v1/jobs/viewshed` - create or reuse a compute job.
 - `GET /api/v1/jobs/{job_id}` - job status/progress.
 - `GET /api/v1/jobs/{job_id}/timeline` - bins with `observer_in_viewshed`.
-- `GET /api/v1/jobs/{job_id}/map?time_index=N` - red LOS footprint as GeoJSON polygons.
+- `GET /api/v1/jobs/{job_id}/map?time_index=N&format=indexes|geojson` - red LOS footprint (default compact indexes for speed).
 - `GET /api/v1/jobs/{job_id}/probe?time_index=N&lat=..&lon=..` - elevation/LOS tooltip data.
 - `GET /api/v1/jobs/{job_id}/ground-track` - satellite ground-track GeoJSON line.
 - `GET /api/v1/health` - health check.
@@ -43,4 +43,5 @@ uvicorn app.main:app --reload
 - Orbit propagation uses SGP4 when available (`ARCTAN_ORBIT_MODE=sgp4`, default), with synthetic fallback.
 - The current ECEF conversion is an approximate TEME->ECEF rotation (GMST only), so tracks are good for visualization/planning but not survey-grade.
 - Probe responses include both geometric elevation (`sat.elevation_deg`) and terrain-aware margin (`terrain_margin_deg`).
+- Performance: map rendering defaults to compact `visible_indexes` encoding to avoid building huge per-cell GeoJSON on every frame.
 - You can increase parallel CPU compute by sending `options.compute_workers` in job requests (or using the UI `Compute Workers` field).

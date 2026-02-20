@@ -26,6 +26,8 @@ EARTH_RADIUS_M = 6371000.0
 TERRAIN_MODE = os.getenv("ARCTAN_TERRAIN_MODE", "srtm")
 ORBIT_MODE = os.getenv("ARCTAN_ORBIT_MODE", "sgp4")
 _SRTM_DATA = None
+_PROCESS_CELL_POINTS: list[tuple[float, float, float]] | None = None
+_PROCESS_COLS = 0
 
 
 def _deg2rad(value: float) -> float:
@@ -265,12 +267,12 @@ def terrain_visibility_metrics(
         }
 
     horizon_dist_m = max(30000.0, min(220000.0, rng * 0.35))
-    horizon_angle, blocker_elev, blocker_dist = terrain_horizon_angle(
-        point_lat,
-        point_lon,
-        point_alt_m,
-        az,
-        horizon_dist_m,
+    horizon_angle, blocker_elev, blocker_dist = _terrain_horizon_angle_cached(
+        round(point_lat, 4),
+        round(point_lon, 4),
+        round(point_alt_m, 1),
+        round(az, 1),
+        round(horizon_dist_m / 5000.0) * 5000.0,
     )
     margin_deg = el - horizon_angle
     visible = margin_deg > 0.15
@@ -310,6 +312,17 @@ def los_visible(
         metrics["blocking_peak_elevation_m"],
         metrics["blocking_peak_distance_km"],
     )
+
+
+@lru_cache(maxsize=2_000_000)
+def _terrain_horizon_angle_cached(
+    point_lat: float,
+    point_lon: float,
+    point_alt_m: float,
+    azimuth_deg: float,
+    max_distance_m: float,
+) -> tuple[float, float | None, float | None]:
+    return terrain_horizon_angle(point_lat, point_lon, point_alt_m, azimuth_deg, max_distance_m)
 
 
 @dataclass
@@ -378,43 +391,38 @@ def run_job(
     start = payload.time_window.start_utc.astimezone(timezone.utc)
     frames = []
     timeline = []
+    cell_points: list[tuple[float, float, float]] = []
+    for row in range(spec.rows):
+        for col in range(spec.cols):
+            c_lat, c_lon = cell_center(spec, row, col)
+            cell_points.append((c_lat, c_lon, terrain_elevation_m(c_lat, c_lon)))
+
+    observer_ground = terrain_elevation_m(payload.observer.lat, payload.observer.lon) + payload.observer.height_m
     cpu_count = os.cpu_count() or 1
     requested_workers = payload.options.compute_workers
     worker_count = requested_workers if requested_workers is not None else max(1, min(8, cpu_count - 1))
     row_chunk = max(1, math.ceil(spec.rows / max(1, worker_count * 2)))
+    chunk_ranges_list = _chunk_ranges(spec.rows, row_chunk)
 
     def compute_visible_serial(sat_lat: float, sat_lon: float, sat_alt: float) -> list[int]:
         visible_indexes: list[int] = []
-        for row in range(spec.rows):
-            for col in range(spec.cols):
-                c_lat, c_lon = cell_center(spec, row, col)
-                point_elev = terrain_elevation_m(c_lat, c_lon)
-                visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
-                if visible:
-                    visible_indexes.append(row * spec.cols + col)
+        for idx, (c_lat, c_lon, point_elev) in enumerate(cell_points):
+            visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
+            if visible:
+                visible_indexes.append(idx)
         return visible_indexes
-
-    def chunk_ranges() -> list[tuple[int, int]]:
-        chunks = []
-        row_start = 0
-        while row_start < spec.rows:
-            row_end = min(spec.rows, row_start + row_chunk)
-            chunks.append((row_start, row_end))
-            row_start = row_end
-        return chunks
 
     def compute_visible_parallel(pool: ProcessPoolExecutor, sat_lat: float, sat_lon: float, sat_alt: float) -> list[int]:
         futures = [
             pool.submit(
                 _visible_indexes_chunk,
-                spec,
                 sat_lat,
                 sat_lon,
                 sat_alt,
                 row_start,
                 row_end,
             )
-            for row_start, row_end in chunk_ranges()
+            for row_start, row_end in chunk_ranges_list
         ]
         visible_indexes: list[int] = []
         for future in futures:
@@ -422,7 +430,15 @@ def run_job(
         return visible_indexes
 
     use_parallel = worker_count > 1 and spec.rows > 1
-    pool_context = ProcessPoolExecutor(max_workers=worker_count) if use_parallel else None
+    pool_context = (
+        ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_init_visible_worker,
+            initargs=(cell_points, spec.cols),
+        )
+        if use_parallel
+        else None
+    )
     try:
         for idx in range(time_steps):
             t_seconds = idx * payload.sampling.timestep_s
@@ -442,14 +458,13 @@ def run_job(
             else:
                 visible_indexes = compute_visible_serial(sat_lat, sat_lon, sat_alt)
 
-            obs_ground = terrain_elevation_m(payload.observer.lat, payload.observer.lon) + payload.observer.height_m
             obs_visible, obs_az, obs_el, obs_rng, blocker_elev, blocker_dist = los_visible(
                 sat_lat,
                 sat_lon,
                 sat_alt,
                 payload.observer.lat,
                 payload.observer.lon,
-                obs_ground,
+                observer_ground,
             )
 
             frames.append(
@@ -501,19 +516,37 @@ def run_job(
 
 
 def _visible_indexes_chunk(
-    spec: GridSpec,
     sat_lat: float,
     sat_lon: float,
     sat_alt: float,
     row_start: int,
     row_end: int,
 ) -> list[int]:
+    if _PROCESS_CELL_POINTS is None:
+        return []
+
     visible_indexes: list[int] = []
-    for row in range(row_start, row_end):
-        for col in range(spec.cols):
-            c_lat, c_lon = cell_center(spec, row, col)
-            point_elev = terrain_elevation_m(c_lat, c_lon)
-            visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
-            if visible:
-                visible_indexes.append(row * spec.cols + col)
+    start_idx = row_start * _PROCESS_COLS
+    end_idx = row_end * _PROCESS_COLS
+    for idx in range(start_idx, end_idx):
+        c_lat, c_lon, point_elev = _PROCESS_CELL_POINTS[idx]
+        visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
+        if visible:
+            visible_indexes.append(idx)
     return visible_indexes
+
+
+def _chunk_ranges(total_rows: int, row_chunk: int) -> list[tuple[int, int]]:
+    chunks = []
+    row_start = 0
+    while row_start < total_rows:
+        row_end = min(total_rows, row_start + row_chunk)
+        chunks.append((row_start, row_end))
+        row_start = row_end
+    return chunks
+
+
+def _init_visible_worker(cell_points: list[tuple[float, float, float]], cols: int) -> None:
+    global _PROCESS_CELL_POINTS, _PROCESS_COLS
+    _PROCESS_CELL_POINTS = cell_points
+    _PROCESS_COLS = cols
