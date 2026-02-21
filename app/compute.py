@@ -1,12 +1,7 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import os
-from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from functools import lru_cache
 
 try:
@@ -14,20 +9,11 @@ try:
 except Exception:  # noqa: BLE001
     srtm = None
 
-try:
-    from sgp4.api import Satrec, jday  # type: ignore
-except Exception:  # noqa: BLE001
-    Satrec = None
-    jday = None
-
-from .schemas import ViewshedJobRequest
-
 EARTH_RADIUS_M = 6371000.0
 TERRAIN_MODE = os.getenv("ARCTAN_TERRAIN_MODE", "srtm")
-ORBIT_MODE = os.getenv("ARCTAN_ORBIT_MODE", "sgp4")
+DEFAULT_REFRACTION_COEFF = float(os.getenv("ARCTAN_REFRACTION_COEFF", "0.0"))
+HIGH_DETAIL_SAMPLE_STEP_M = float(os.getenv("ARCTAN_SAMPLE_STEP_M", "90.0"))
 _SRTM_DATA = None
-_PROCESS_CELL_POINTS: list[tuple[float, float, float]] | None = None
-_PROCESS_COLS = 0
 
 
 def _deg2rad(value: float) -> float:
@@ -42,60 +28,6 @@ def _wrap_lon(lon: float) -> float:
     return ((lon + 180.0) % 360.0) - 180.0
 
 
-def lla_to_ecef(lat_deg: float, lon_deg: float, alt_m: float) -> tuple[float, float, float]:
-    lat = _deg2rad(lat_deg)
-    lon = _deg2rad(lon_deg)
-    r = EARTH_RADIUS_M + alt_m
-    x = r * math.cos(lat) * math.cos(lon)
-    y = r * math.cos(lat) * math.sin(lon)
-    z = r * math.sin(lat)
-    return x, y, z
-
-
-def ecef_to_lla(x: float, y: float, z: float) -> tuple[float, float, float]:
-    lon = math.atan2(y, x)
-    p = math.sqrt(x * x + y * y)
-    lat = math.atan2(z, p)
-    r = math.sqrt(x * x + y * y + z * z)
-    alt = r - EARTH_RADIUS_M
-    return _rad2deg(lat), _rad2deg(lon), alt
-
-
-def enu_vector(
-    origin_lat_deg: float,
-    origin_lon_deg: float,
-    origin_ecef: tuple[float, float, float],
-    target_ecef: tuple[float, float, float],
-) -> tuple[float, float, float]:
-    lat = _deg2rad(origin_lat_deg)
-    lon = _deg2rad(origin_lon_deg)
-    dx = target_ecef[0] - origin_ecef[0]
-    dy = target_ecef[1] - origin_ecef[1]
-    dz = target_ecef[2] - origin_ecef[2]
-    east = -math.sin(lon) * dx + math.cos(lon) * dy
-    north = -math.sin(lat) * math.cos(lon) * dx - math.sin(lat) * math.sin(lon) * dy + math.cos(lat) * dz
-    up = math.cos(lat) * math.cos(lon) * dx + math.cos(lat) * math.sin(lon) * dy + math.sin(lat) * dz
-    return east, north, up
-
-
-def az_el_range(
-    target_lat_deg: float,
-    target_lon_deg: float,
-    target_alt_m: float,
-    sat_lat_deg: float,
-    sat_lon_deg: float,
-    sat_alt_m: float,
-) -> tuple[float, float, float]:
-    target_ecef = lla_to_ecef(target_lat_deg, target_lon_deg, target_alt_m)
-    sat_ecef = lla_to_ecef(sat_lat_deg, sat_lon_deg, sat_alt_m)
-    east, north, up = enu_vector(target_lat_deg, target_lon_deg, target_ecef, sat_ecef)
-    az = (_rad2deg(math.atan2(east, north)) + 360.0) % 360.0
-    horizontal = math.sqrt(east * east + north * north)
-    el = _rad2deg(math.atan2(up, horizontal))
-    rng = math.sqrt(east * east + north * north + up * up)
-    return az, el, rng
-
-
 def terrain_elevation_m(lat_deg: float, lon_deg: float) -> float:
     lat_q = round(lat_deg, 4)
     lon_q = round(lon_deg, 4)
@@ -108,7 +40,6 @@ def _terrain_elevation_cached(lat_deg: float, lon_deg: float) -> float:
         real = _srtm_elevation_m(lat_deg, lon_deg)
         if real is not None:
             return real
-
     return _synthetic_terrain_elevation_m(lat_deg, lon_deg)
 
 
@@ -137,75 +68,6 @@ def _synthetic_terrain_elevation_m(lat_deg: float, lon_deg: float) -> float:
     return max(0.0, base)
 
 
-def sat_subpoint(
-    observer_lat: float,
-    observer_lon: float,
-    tle_line1: str,
-    tle_line2: str,
-    t_seconds: float,
-    absolute_timestamp: float | None = None,
-) -> tuple[float, float, float]:
-    if ORBIT_MODE != "synthetic" and Satrec is not None and jday is not None and absolute_timestamp is not None:
-        real = _sat_subpoint_sgp4(tle_line1, tle_line2, absolute_timestamp)
-        if real is not None:
-            return real
-
-    seed = hashlib.sha256(f"{tle_line1}|{tle_line2}".encode("utf-8")).digest()
-    phase = int.from_bytes(seed[:4], "big") / (2**32) * (2 * math.pi) + 0.4
-    omega = 2.0 * math.pi / (92 * 60)
-    lat = observer_lat + 18.0 * math.sin(omega * t_seconds + phase)
-    lon = observer_lon + 24.0 * math.cos(omega * t_seconds + phase * 0.7)
-    return max(-85.0, min(85.0, lat)), _wrap_lon(lon), 550000.0
-
-
-@lru_cache(maxsize=128)
-def _satrec_from_tle(line1: str, line2: str):
-    if Satrec is None:
-        return None
-    try:
-        return Satrec.twoline2rv(line1, line2)
-    except Exception:  # noqa: BLE001
-        return None
-
-
-def _gmst_rad(jd: float, fr: float) -> float:
-    t_ut1 = ((jd - 2451545.0) + fr) / 36525.0
-    theta_deg = (
-        280.46061837
-        + 360.98564736629 * ((jd - 2451545.0) + fr)
-        + 0.000387933 * t_ut1 * t_ut1
-        - (t_ut1 * t_ut1 * t_ut1) / 38710000.0
-    )
-    return _deg2rad(theta_deg % 360.0)
-
-
-def _sat_subpoint_sgp4(tle_line1: str, tle_line2: str, absolute_timestamp: float) -> tuple[float, float, float] | None:
-    if Satrec is None or jday is None:
-        return None
-
-    sat = _satrec_from_tle(tle_line1, tle_line2)
-    if sat is None:
-        return None
-
-    dt = datetime.fromtimestamp(absolute_timestamp, tz=timezone.utc)
-    jd, fr = jday(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second + dt.microsecond * 1e-6)
-    err, teme_pos_km, _teme_vel_km_s = sat.sgp4(jd, fr)
-    if err != 0:
-        return None
-
-    theta = _gmst_rad(jd, fr)
-    cos_t = math.cos(theta)
-    sin_t = math.sin(theta)
-    xt, yt, zt = teme_pos_km
-
-    # Approximate TEME -> ECEF rotation with GMST.
-    x = cos_t * xt + sin_t * yt
-    y = -sin_t * xt + cos_t * yt
-    z = zt
-    lat, lon, alt_m = ecef_to_lla(x * 1000.0, y * 1000.0, z * 1000.0)
-    return lat, lon, max(0.0, alt_m)
-
-
 def destination_point(lat_deg: float, lon_deg: float, bearing_deg: float, distance_m: float) -> tuple[float, float]:
     lat1 = _deg2rad(lat_deg)
     lon1 = _deg2rad(lon_deg)
@@ -219,334 +81,277 @@ def destination_point(lat_deg: float, lon_deg: float, bearing_deg: float, distan
     return _rad2deg(lat2), _wrap_lon(_rad2deg(lon2))
 
 
-def terrain_horizon_angle(
+def great_circle_distance_m(lat1_deg: float, lon1_deg: float, lat2_deg: float, lon2_deg: float) -> float:
+    lat1 = _deg2rad(lat1_deg)
+    lon1 = _deg2rad(lon1_deg)
+    lat2 = _deg2rad(lat2_deg)
+    lon2 = _deg2rad(lon2_deg)
+    d_lat = lat2 - lat1
+    d_lon = lon2 - lon1
+    sin_dlat = math.sin(d_lat * 0.5)
+    sin_dlon = math.sin(d_lon * 0.5)
+    a = sin_dlat * sin_dlat + math.cos(lat1) * math.cos(lat2) * sin_dlon * sin_dlon
+    return 2.0 * EARTH_RADIUS_M * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def initial_bearing_deg(lat1_deg: float, lon1_deg: float, lat2_deg: float, lon2_deg: float) -> float:
+    lat1 = _deg2rad(lat1_deg)
+    lat2 = _deg2rad(lat2_deg)
+    d_lon = _deg2rad(lon2_deg - lon1_deg)
+    y = math.sin(d_lon) * math.cos(lat2)
+    x = math.cos(lat1) * math.sin(lat2) - math.sin(lat1) * math.cos(lat2) * math.cos(d_lon)
+    return (_rad2deg(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def _curvature_drop_m(distance_m: float, refraction_coeff: float = 0.0) -> float:
+    effective_radius = EARTH_RADIUS_M / max(1e-6, 1.0 - refraction_coeff)
+    return (distance_m * distance_m) / (2.0 * effective_radius)
+
+
+def _effective_earth_radius_m(refraction_coeff: float) -> float:
+    return EARTH_RADIUS_M / max(1e-6, 1.0 - refraction_coeff)
+
+
+def physical_horizon_distance_m(observer_alt_m: float, refraction_coeff: float = 0.0) -> float:
+    h = max(0.0, observer_alt_m)
+    r = _effective_earth_radius_m(refraction_coeff)
+    return math.sqrt(max(0.0, (r + h) * (r + h) - (r * r)))
+
+
+def _trace_ray_samples(
+    observer_lat: float,
+    observer_lon: float,
+    observer_alt_m: float,
+    azimuth_deg: float,
+    max_distance_m: float,
+    sample_step_m: float,
+    refraction_coeff: float,
+) -> list[dict]:
+    max_distance_m = max(1.0, max_distance_m)
+    sample_step_m = max(1.0, sample_step_m)
+    sample_count = int(math.ceil(max_distance_m / sample_step_m)) + 1
+    sample_count = max(2, min(sample_count, 10000))
+    real_step_m = max_distance_m / (sample_count - 1)
+
+    samples: list[dict] = []
+    running_horizon = -90.0
+    for i in range(sample_count):
+        distance_m = real_step_m * i
+        lat, lon = destination_point(observer_lat, observer_lon, azimuth_deg, distance_m)
+        terrain_m = terrain_elevation_m(lat, lon)
+        apparent_m = terrain_m - _curvature_drop_m(distance_m, refraction_coeff)
+        angle_deg = -90.0 if distance_m <= 0.0 else _rad2deg(math.atan2(apparent_m - observer_alt_m, distance_m))
+        running_horizon = max(running_horizon, angle_deg)
+        samples.append(
+            {
+                "distance_m": distance_m,
+                "lat": lat,
+                "lon": lon,
+                "terrain_elevation_m": terrain_m,
+                "apparent_elevation_m": apparent_m,
+                "elevation_angle_deg": angle_deg,
+                "running_horizon_angle_deg": running_horizon,
+            }
+        )
+    return samples
+
+
+def terrain_horizon_peak(
     point_lat: float,
     point_lon: float,
     point_alt_m: float,
     azimuth_deg: float,
     max_distance_m: float,
-) -> tuple[float, float | None, float | None]:
-    horizon_angle = -90.0
-    peak_elev = None
-    peak_dist_km = None
-    step_m = 4000.0
-    distance = step_m
-    while distance <= max_distance_m:
-        s_lat, s_lon = destination_point(point_lat, point_lon, azimuth_deg, distance)
-        sample_terrain = terrain_elevation_m(s_lat, s_lon)
-        sample_angle = _rad2deg(math.atan2(sample_terrain - point_alt_m, distance))
-        if sample_angle > horizon_angle:
-            horizon_angle = sample_angle
-            peak_elev = sample_terrain
-            peak_dist_km = distance / 1000.0
-        distance += step_m
-    if horizon_angle < -90.0:
-        horizon_angle = -90.0
-    return horizon_angle, peak_elev, peak_dist_km
-
-
-def terrain_visibility_metrics(
-    sat_lat: float,
-    sat_lon: float,
-    sat_alt_m: float,
-    point_lat: float,
-    point_lon: float,
-    point_alt_m: float,
-) -> dict:
-    az, el, rng = az_el_range(point_lat, point_lon, point_alt_m, sat_lat, sat_lon, sat_alt_m)
-    if el <= 0.0:
-        return {
-            "visible": False,
-            "azimuth_deg": az,
-            "sat_elevation_deg": el,
-            "range_m": rng,
-            "terrain_horizon_angle_deg": None,
-            "terrain_margin_deg": None,
-            "blocking_peak_elevation_m": None,
-            "blocking_peak_distance_km": None,
-        }
-
-    horizon_dist_m = max(30000.0, min(220000.0, rng * 0.35))
-    horizon_angle, blocker_elev, blocker_dist = _terrain_horizon_angle_cached(
-        round(point_lat, 4),
-        round(point_lon, 4),
-        round(point_alt_m, 1),
-        round(az, 1),
-        round(horizon_dist_m / 5000.0) * 5000.0,
-    )
-    margin_deg = el - horizon_angle
-    visible = margin_deg > 0.15
-    return {
-        "visible": visible,
-        "azimuth_deg": az,
-        "sat_elevation_deg": el,
-        "range_m": rng,
-        "terrain_horizon_angle_deg": horizon_angle,
-        "terrain_margin_deg": margin_deg,
-        "blocking_peak_elevation_m": None if visible else blocker_elev,
-        "blocking_peak_distance_km": None if visible else blocker_dist,
-    }
-
-
-def los_visible(
-    sat_lat: float,
-    sat_lon: float,
-    sat_alt_m: float,
-    point_lat: float,
-    point_lon: float,
-    point_alt_m: float,
-) -> tuple[bool, float, float, float, float | None, float | None]:
-    metrics = terrain_visibility_metrics(
-        sat_lat,
-        sat_lon,
-        sat_alt_m,
+    sample_step_m: float,
+    refraction_coeff: float = DEFAULT_REFRACTION_COEFF,
+) -> tuple[float, float | None, float | None, float | None, float | None]:
+    samples = _trace_ray_samples(
         point_lat,
         point_lon,
         point_alt_m,
+        azimuth_deg,
+        max_distance_m,
+        sample_step_m,
+        refraction_coeff,
     )
+    if not samples:
+        horizon_angle = -90.0
+        return horizon_angle, None, None, None, None
+
+    final_horizon_angle = max(s["elevation_angle_deg"] for s in samples)
+    eps_deg = 0.01
+    peak = None
+    for s in samples:
+        if s["running_horizon_angle_deg"] >= final_horizon_angle - eps_deg:
+            peak = s
+            break
+    if peak is None:
+        peak = max(samples, key=lambda s: s["elevation_angle_deg"])
     return (
-        metrics["visible"],
-        metrics["azimuth_deg"],
-        metrics["sat_elevation_deg"],
-        metrics["range_m"],
-        metrics["blocking_peak_elevation_m"],
-        metrics["blocking_peak_distance_km"],
+        peak["elevation_angle_deg"],
+        peak["terrain_elevation_m"],
+        peak["distance_m"] / 1000.0,
+        peak["lat"],
+        peak["lon"],
     )
 
 
-@lru_cache(maxsize=2_000_000)
-def _terrain_horizon_angle_cached(
+def horizon_splat(
     point_lat: float,
     point_lon: float,
     point_alt_m: float,
-    azimuth_deg: float,
-    max_distance_m: float,
-) -> tuple[float, float | None, float | None]:
-    return terrain_horizon_angle(point_lat, point_lon, point_alt_m, azimuth_deg, max_distance_m)
-
-
-@dataclass
-class GridSpec:
-    min_lon: float
-    min_lat: float
-    max_lon: float
-    max_lat: float
-    rows: int
-    cols: int
-    lat_step: float
-    lon_step: float
-
-
-def build_grid(bbox: list[float], grid_m: int) -> GridSpec:
-    min_lon, min_lat, max_lon, max_lat = bbox
-    mid_lat = (min_lat + max_lat) / 2.0
-    lat_step = grid_m / 111320.0
-    lon_step = grid_m / max(111320.0 * math.cos(_deg2rad(mid_lat)), 1e-6)
-    rows = max(1, int(math.ceil((max_lat - min_lat) / lat_step)))
-    cols = max(1, int(math.ceil((max_lon - min_lon) / lon_step)))
-    return GridSpec(min_lon, min_lat, max_lon, max_lat, rows, cols, lat_step, lon_step)
-
-
-def cell_center(spec: GridSpec, row: int, col: int) -> tuple[float, float]:
-    lat = spec.min_lat + (row + 0.5) * spec.lat_step
-    lon = spec.min_lon + (col + 0.5) * spec.lon_step
-    return lat, lon
-
-
-def cell_polygon(spec: GridSpec, row: int, col: int) -> list[list[float]]:
-    min_lat = spec.min_lat + row * spec.lat_step
-    max_lat = min_lat + spec.lat_step
-    min_lon = spec.min_lon + col * spec.lon_step
-    max_lon = min_lon + spec.lon_step
-    return [
-        [min_lon, min_lat],
-        [max_lon, min_lat],
-        [max_lon, max_lat],
-        [min_lon, max_lat],
-        [min_lon, min_lat],
-    ]
-
-
-def fingerprint(payload: ViewshedJobRequest) -> str:
-    normalized = json.dumps(
-        {
-            "payload": payload.model_dump(mode="json"),
-            "terrain_mode": TERRAIN_MODE,
-            "orbit_mode": ORBIT_MODE,
-        },
-        sort_keys=True,
-    )
-    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-
-
-def run_job(
-    payload: ViewshedJobRequest,
-    set_progress,
+    azimuth_step_deg: float,
+    refraction_coeff: float = DEFAULT_REFRACTION_COEFF,
 ) -> dict:
-    spec = build_grid(payload.aoi.bbox, payload.sampling.grid_m)
-
-    delta_s = (payload.time_window.end_utc - payload.time_window.start_utc).total_seconds()
-    time_steps = int(math.floor(delta_s / payload.sampling.timestep_s)) + 1
-
-    start = payload.time_window.start_utc.astimezone(timezone.utc)
-    frames = []
-    timeline = []
-    cell_points: list[tuple[float, float, float]] = []
-    for row in range(spec.rows):
-        for col in range(spec.cols):
-            c_lat, c_lon = cell_center(spec, row, col)
-            cell_points.append((c_lat, c_lon, terrain_elevation_m(c_lat, c_lon)))
-
-    observer_ground = terrain_elevation_m(payload.observer.lat, payload.observer.lon) + payload.observer.height_m
-    cpu_count = os.cpu_count() or 1
-    requested_workers = payload.options.compute_workers
-    worker_count = requested_workers if requested_workers is not None else max(1, min(8, cpu_count - 1))
-    row_chunk = max(1, math.ceil(spec.rows / max(1, worker_count * 2)))
-    chunk_ranges_list = _chunk_ranges(spec.rows, row_chunk)
-
-    def compute_visible_serial(sat_lat: float, sat_lon: float, sat_alt: float) -> list[int]:
-        visible_indexes: list[int] = []
-        for idx, (c_lat, c_lon, point_elev) in enumerate(cell_points):
-            visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
-            if visible:
-                visible_indexes.append(idx)
-        return visible_indexes
-
-    def compute_visible_parallel(pool: ProcessPoolExecutor, sat_lat: float, sat_lon: float, sat_alt: float) -> list[int]:
-        futures = [
-            pool.submit(
-                _visible_indexes_chunk,
-                sat_lat,
-                sat_lon,
-                sat_alt,
-                row_start,
-                row_end,
-            )
-            for row_start, row_end in chunk_ranges_list
-        ]
-        visible_indexes: list[int] = []
-        for future in futures:
-            visible_indexes.extend(future.result())
-        return visible_indexes
-
-    use_parallel = worker_count > 1 and spec.rows > 1
-    pool_context = (
-        ProcessPoolExecutor(
-            max_workers=worker_count,
-            initializer=_init_visible_worker,
-            initargs=(cell_points, spec.cols),
+    bins = []
+    points = []
+    horizon_cap_m = physical_horizon_distance_m(point_alt_m, refraction_coeff)
+    max_distance_m = horizon_cap_m
+    azimuth = 0.0
+    while azimuth < 360.0:
+        angle, peak_elev, peak_dist_km, peak_lat, peak_lon = terrain_horizon_peak(
+            point_lat,
+            point_lon,
+            point_alt_m,
+            azimuth,
+            max_distance_m,
+            HIGH_DETAIL_SAMPLE_STEP_M,
+            refraction_coeff,
         )
-        if use_parallel
-        else None
-    )
-    try:
-        for idx in range(time_steps):
-            t_seconds = idx * payload.sampling.timestep_s
-            timestamp = start.timestamp() + t_seconds
-            iso_time = datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-            sat_lat, sat_lon, sat_alt = sat_subpoint(
-                payload.observer.lat,
-                payload.observer.lon,
-                payload.tle.line1,
-                payload.tle.line2,
-                t_seconds,
-                absolute_timestamp=timestamp,
-            )
+        if peak_dist_km is not None and peak_lat is not None and peak_lon is not None:
+            points.append([peak_lon, peak_lat])
+        bins.append(
+            {
+                "azimuth_deg": round(azimuth, 3),
+                "terrain_horizon_angle_deg": round(angle, 4),
+                "peak_distance_km": None if peak_dist_km is None else round(peak_dist_km, 4),
+                "peak_elevation_m": None if peak_elev is None else round(peak_elev, 3),
+                "peak_lat": None if peak_lat is None else round(peak_lat, 6),
+                "peak_lon": None if peak_lon is None else round(peak_lon, 6),
+            }
+        )
+        azimuth += azimuth_step_deg
 
-            if pool_context is not None:
-                visible_indexes = compute_visible_parallel(pool_context, sat_lat, sat_lon, sat_alt)
-            else:
-                visible_indexes = compute_visible_serial(sat_lat, sat_lon, sat_alt)
+    if points and points[0] != points[-1]:
+        points.append(points[0])
 
-            obs_visible, obs_az, obs_el, obs_rng, blocker_elev, blocker_dist = los_visible(
-                sat_lat,
-                sat_lon,
-                sat_alt,
-                payload.observer.lat,
-                payload.observer.lon,
-                observer_ground,
-            )
-
-            frames.append(
+    peak_bin = max(bins, key=lambda b: b["terrain_horizon_angle_deg"]) if bins else None
+    return {
+        "observer": {"lat": point_lat, "lon": point_lon, "alt_m": round(point_alt_m, 3)},
+        "sampling": {
+            "effective_max_distance_km": round(max_distance_m / 1000.0, 5),
+            "physical_horizon_km": round(horizon_cap_m / 1000.0, 5),
+            "azimuth_step_deg": azimuth_step_deg,
+            "sample_step_m": HIGH_DETAIL_SAMPLE_STEP_M,
+            "refraction_coeff": refraction_coeff,
+            "bins": len(bins),
+        },
+        "peak": peak_bin,
+        "horizon_bins": bins,
+        "horizon_splat_geojson": {
+            "type": "FeatureCollection",
+            "features": [
                 {
-                    "time_index": idx,
-                    "timestamp_utc": iso_time,
-                    "sat": {"lat": sat_lat, "lon": sat_lon, "alt_m": sat_alt},
-                    "visible_indexes": visible_indexes,
-                    "observer": {
-                        "in_viewshed": obs_visible,
-                        "azimuth_deg": round(obs_az, 3),
-                        "elevation_deg": round(obs_el, 3),
-                        "range_km": round(obs_rng / 1000.0, 3),
-                        "blocking_peak_elevation_m": None if blocker_elev is None else round(blocker_elev, 2),
-                        "blocking_peak_distance_km": None if blocker_dist is None else round(blocker_dist, 3),
+                    "type": "Feature",
+                    "properties": {
+                        "kind": "terrain_horizon_splat",
+                        "observer_lat": point_lat,
+                        "observer_lon": point_lon,
+                    },
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [points],
                     },
                 }
-            )
-            timeline.append(
-                {
-                    "time_index": idx,
-                    "time_utc": iso_time,
-                    "observer_in_viewshed": obs_visible,
-                    "visible_cells": len(visible_indexes),
-                }
-            )
-
-            progress = int(((idx + 1) / time_steps) * 100)
-            set_progress(progress, idx + 1, time_steps)
-    finally:
-        if pool_context is not None:
-            pool_context.shutdown(wait=True)
-
-    return {
-        "orbit_mode": ORBIT_MODE,
-        "grid": {
-            "min_lon": spec.min_lon,
-            "min_lat": spec.min_lat,
-            "max_lon": spec.max_lon,
-            "max_lat": spec.max_lat,
-            "rows": spec.rows,
-            "cols": spec.cols,
-            "lat_step": spec.lat_step,
-            "lon_step": spec.lon_step,
+            ],
         },
-        "timeline": timeline,
-        "frames": frames,
     }
 
 
-def _visible_indexes_chunk(
-    sat_lat: float,
-    sat_lon: float,
-    sat_alt: float,
-    row_start: int,
-    row_end: int,
-) -> list[int]:
-    if _PROCESS_CELL_POINTS is None:
-        return []
+def terrain_profile(
+    observer_lat: float,
+    observer_lon: float,
+    observer_alt_m: float,
+    target_lat: float,
+    target_lon: float,
+    refraction_coeff: float = DEFAULT_REFRACTION_COEFF,
+) -> dict:
+    requested_distance_m = max(1.0, great_circle_distance_m(observer_lat, observer_lon, target_lat, target_lon))
+    bearing_deg = initial_bearing_deg(observer_lat, observer_lon, target_lat, target_lon)
+    horizon_cap_m = physical_horizon_distance_m(observer_alt_m, refraction_coeff)
+    effective_distance_m = min(requested_distance_m, horizon_cap_m)
 
-    visible_indexes: list[int] = []
-    start_idx = row_start * _PROCESS_COLS
-    end_idx = row_end * _PROCESS_COLS
-    for idx in range(start_idx, end_idx):
-        c_lat, c_lon, point_elev = _PROCESS_CELL_POINTS[idx]
-        visible, *_ = los_visible(sat_lat, sat_lon, sat_alt, c_lat, c_lon, point_elev)
-        if visible:
-            visible_indexes.append(idx)
-    return visible_indexes
+    ray_samples = _trace_ray_samples(
+        observer_lat,
+        observer_lon,
+        observer_alt_m,
+        bearing_deg,
+        effective_distance_m,
+        HIGH_DETAIL_SAMPLE_STEP_M,
+        refraction_coeff,
+    )
 
+    target_lat_eff, target_lon_eff = destination_point(observer_lat, observer_lon, bearing_deg, effective_distance_m)
+    target_terrain_m = terrain_elevation_m(target_lat_eff, target_lon_eff)
+    target_apparent_m = target_terrain_m - _curvature_drop_m(effective_distance_m, refraction_coeff)
 
-def _chunk_ranges(total_rows: int, row_chunk: int) -> list[tuple[int, int]]:
-    chunks = []
-    row_start = 0
-    while row_start < total_rows:
-        row_end = min(total_rows, row_start + row_chunk)
-        chunks.append((row_start, row_end))
-        row_start = row_end
-    return chunks
+    samples = []
+    peak = None
+    max_obstruction = None
+    first_redline_intersection = None
+    for s in ray_samples:
+        distance_m = s["distance_m"]
+        fraction = 0.0 if effective_distance_m <= 0 else (distance_m / effective_distance_m)
+        los_geometric_m = observer_alt_m + (target_terrain_m - observer_alt_m) * fraction
+        los_apparent_m = observer_alt_m + (target_apparent_m - observer_alt_m) * fraction
+        clearance_m = s["apparent_elevation_m"] - los_apparent_m
+        clearance_geometric_m = s["terrain_elevation_m"] - los_geometric_m
+        row = {
+            "distance_m": round(distance_m, 3),
+            "lat": round(s["lat"], 8),
+            "lon": round(s["lon"], 8),
+            "terrain_elevation_m": round(s["terrain_elevation_m"], 3),
+            "apparent_elevation_m": round(s["apparent_elevation_m"], 3),
+            "line_of_sight_m": round(los_geometric_m, 3),
+            "line_of_sight_apparent_m": round(los_apparent_m, 3),
+            "clearance_m": round(clearance_m, 3),
+            "clearance_geometric_m": round(clearance_geometric_m, 3),
+            "elevation_angle_deg": round(s["elevation_angle_deg"], 5),
+            "running_horizon_angle_deg": round(s["running_horizon_angle_deg"], 5),
+        }
+        samples.append(row)
+        if peak is None or row["elevation_angle_deg"] > peak["elevation_angle_deg"]:
+            peak = row
+        if max_obstruction is None or row["clearance_m"] > max_obstruction["clearance_m"]:
+            max_obstruction = row
+        if (
+            first_redline_intersection is None
+            and distance_m >= max(HIGH_DETAIL_SAMPLE_STEP_M, 1.0)
+            and row["clearance_m"] >= 0.0
+        ):
+            first_redline_intersection = row
 
-
-def _init_visible_worker(cell_points: list[tuple[float, float, float]], cols: int) -> None:
-    global _PROCESS_CELL_POINTS, _PROCESS_COLS
-    _PROCESS_CELL_POINTS = cell_points
-    _PROCESS_COLS = cols
+    return {
+        "observer": {
+            "lat": round(observer_lat, 8),
+            "lon": round(observer_lon, 8),
+            "alt_m": round(observer_alt_m, 3),
+        },
+        "target": {
+            "lat": round(target_lat_eff, 8),
+            "lon": round(target_lon_eff, 8),
+            "terrain_elevation_m": round(target_terrain_m, 3),
+            "apparent_elevation_m": round(target_apparent_m, 3),
+        },
+        "bearing_deg": round(bearing_deg, 5),
+        "requested_distance_km": round(requested_distance_m / 1000.0, 5),
+        "distance_km": round(effective_distance_m / 1000.0, 5),
+        "physical_horizon_km": round(horizon_cap_m / 1000.0, 5),
+        "target_within_horizon": requested_distance_m <= horizon_cap_m,
+        "sample_step_m": HIGH_DETAIL_SAMPLE_STEP_M,
+        "refraction_coeff": refraction_coeff,
+        "samples": samples,
+        "peak": peak,
+        "redline_intersection": first_redline_intersection,
+        "max_obstruction": max_obstruction,
+    }

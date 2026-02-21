@@ -1,12 +1,10 @@
-# ArcTan (CPU-Only Terrain Viewshed)
+# ArcTan (Terrain Horizon Splat)
 
-ArcTan is a server-compute satellite viewshed prototype:
+ArcTan now focuses on one workflow:
 
-- All LOS/viewshed computation is done server-side on CPU.
-- The frontend is render-only (2D Leaflet UI).
-- Red map overlay shows areas with direct satellite line-of-sight over terrain.
-- Bottom timeline turns red where the observer coordinate is in viewshed.
-- Hover probe returns terrain elevation and LOS metrics for the hovered point.
+- Pick a POI.
+- Compute terrain-driven horizon splat around that POI.
+- Hover the horizon line to read bearing, horizon angle, peak distance, and peak elevation.
 
 ## Quick Start
 
@@ -20,28 +18,57 @@ pip install -r requirements.txt
 3. Run the app:
 
 ```bash
-uvicorn app.main:app --reload
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-4. Open `http://127.0.0.1:8000`.
+4. Open `http://127.0.0.1:8000` locally (or `http://<your-machine-ip>:8000` from another device).
 
 ## API Endpoints
 
-- `POST /api/v1/jobs/viewshed` - create or reuse a compute job.
-- `GET /api/v1/jobs/{job_id}` - job status/progress.
-- `GET /api/v1/jobs/{job_id}/timeline` - bins with `observer_in_viewshed`.
-- `GET /api/v1/jobs/{job_id}/map?time_index=N&format=indexes|geojson` - red LOS footprint (default compact indexes for speed).
-- `GET /api/v1/jobs/{job_id}/probe?time_index=N&lat=..&lon=..` - elevation/LOS tooltip data.
-- `GET /api/v1/jobs/{job_id}/ground-track` - satellite ground-track GeoJSON line.
+- `POST /api/v1/horizon-splat` - compute terrain horizon splat from observer POI.
+- `POST /api/v1/terrain-profile` - profile terrain/elevation line between POI and selected target.
 - `GET /api/v1/health` - health check.
-- `GET /api/v1/capabilities` - server limits.
+- `GET /api/v1/capabilities` - terrain mode and sampling limits.
 
 ## Notes
 
-- Terrain elevation now uses SRTM data when available (`srtm.py`) and falls back to synthetic terrain if SRTM is unavailable for a point.
-- You can force synthetic terrain for testing with `ARCTAN_TERRAIN_MODE=synthetic`.
-- Orbit propagation uses SGP4 when available (`ARCTAN_ORBIT_MODE=sgp4`, default), with synthetic fallback.
-- The current ECEF conversion is an approximate TEME->ECEF rotation (GMST only), so tracks are good for visualization/planning but not survey-grade.
-- Probe responses include both geometric elevation (`sat.elevation_deg`) and terrain-aware margin (`terrain_margin_deg`).
-- Performance: map rendering defaults to compact `visible_indexes` encoding to avoid building huge per-cell GeoJSON on every frame.
-- You can increase parallel CPU compute by sending `options.compute_workers` in job requests (or using the UI `Compute Workers` field).
+- Terrain elevation uses SRTM when available and falls back to synthetic terrain.
+- Set `ARCTAN_TERRAIN_MODE=synthetic` to force synthetic terrain.
+- Horizon is selected by maximum apparent terrain horizon angle per azimuth, including Earth curvature drop.
+
+## Local Offline Data (Map + Terrain)
+
+The UI now expects local map tiles at `/tiles/{z}/{x}/{y}.png`.
+
+1. Download local raster tiles for your operating area:
+
+```bash
+python scripts/prefetch_tiles.py --bbox "-116.5,35.5,-114.0,37.5" --min-zoom 6 --max-zoom 12 --out-dir data/tiles
+```
+
+2. Prefetch SRTM terrain tiles for the same area:
+
+```bash
+python scripts/prefetch_srtm.py --bbox "-116.5,35.5,-114.0,37.5"
+```
+
+3. Run app (optionally point to a custom tile directory):
+
+```bash
+ARCTAN_TILE_DIR=data/tiles uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+If local tiles are missing, map imagery will not render and status will show a local tile warning.
+
+## Optional Python Proxy Frontend
+
+If you want a single Python entrypoint in front of the app (for Cloudflare tunnel routing), run:
+
+```bash
+ARCTAN_UPSTREAM=http://127.0.0.1:8000 ARCTAN_TILE_DIR=data/tiles uvicorn proxy_app:app --host 0.0.0.0 --port 8080
+```
+
+Then point Cloudflare tunnel to `http://127.0.0.1:8080`.
+
+- `/tiles/*` are served directly from disk by the proxy with long cache headers.
+- All other routes are reverse-proxied to the FastAPI app on port `8000`.

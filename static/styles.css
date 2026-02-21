@@ -73,29 +73,9 @@ button:hover {
 
 #map {
   width: 100%;
-  height: calc(100vh - 98px);
+  height: 100vh;
 }
 
-.timeline-wrap {
-  height: 118px;
-  border-top: 1px solid #555d67;
-  background: #353b43;
-  padding: 6px 10px;
-}
-
-#timeline {
-  margin: 0;
-}
-
-#timeline-canvas {
-  margin-top: 6px;
-  width: 100%;
-  background: #2c3137;
-  border-radius: 6px;
-  border: 1px solid #4b535d;
-}
-
-#time-label,
 #status,
 #probe {
   font-size: 12px;
@@ -124,6 +104,6 @@ button:hover {
   }
 
   #map {
-    height: 55vh;
+    height: 70vh;
   }
 }

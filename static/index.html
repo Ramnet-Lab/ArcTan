@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ArcTan Viewshed</title>
+    <title>ArcTan Terrain Horizon</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png" />
     <link
       rel="stylesheet"
       href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -16,46 +17,36 @@
     <div class="layout">
       <aside class="panel">
         <h1>ArcTan</h1>
-        <p class="subtitle">CPU terrain-aware satellite viewshed</p>
+        <p class="subtitle">Terrain-driven horizon splat</p>
 
-        <label>Observer Lat<input id="obs-lat" type="number" value="39.7392" step="0.0001" /></label>
-        <label>Observer Lon<input id="obs-lon" type="number" value="-104.9903" step="0.0001" /></label>
-        <label>Observer Height (m)<input id="obs-height" type="number" value="2" step="0.1" /></label>
-
-        <label>TLE Name<input id="tle-name" type="text" value="ISS" /></label>
-        <label>TLE Line 1<input id="tle-l1" type="text" value="1 25544U 98067A   26050.50000000  .00011000  00000-0  20000-3 0  9992" /></label>
-        <label>TLE Line 2<input id="tle-l2" type="text" value="2 25544  51.6400 120.0000 0005200 250.0000 130.0000 15.50000000    10" /></label>
-
-        <label>Grid (m)
-          <select id="grid-m">
-            <option value="1000">1000 (fast)</option>
-            <option value="500" selected>500</option>
-            <option value="250">250 (detailed)</option>
+        <label>POI Lat<input id="obs-lat" type="number" value="36.1699" step="0.000001" /></label>
+        <label>POI Lon<input id="obs-lon" type="number" value="-115.1398" step="0.000001" /></label>
+        <label>POI Height (m)<input id="obs-height" type="number" value="2" step="0.1" /></label>
+        <label
+          >Map Source
+          <select id="map-source">
+            <option value="local" selected>Local PNG Tiles</option>
+            <option value="online-topo">Online Topographic</option>
+            <option value="online-osm">Online OSM Streets</option>
           </select>
         </label>
-        <label>Step (s)
-          <select id="step-s">
-            <option value="10">10</option>
-            <option value="5" selected>5</option>
-            <option value="2">2</option>
-          </select>
-        </label>
-        <label>Duration (min)<input id="duration-min" type="number" min="1" max="60" value="20" /></label>
-        <label>Compute Workers<input id="workers" type="number" min="1" placeholder="auto" /></label>
 
-        <button id="run-btn">Compute Viewshed</button>
+        <label>Horizon Az Step (deg)<input id="horizon-az-step" type="number" min="0.1" step="0.1" value="2" /></label>
+
+        <button id="horizon-btn">Compute Horizon Splat</button>
+        <button id="line-mode-btn">Line Draw Mode: Off</button>
+        <button id="profile-btn">Terrain Profile</button>
+        <button id="export-csv-btn">Export Horizon CSV</button>
+        <button id="export-map-btn">Export Map PNG</button>
         <p id="status">Idle</p>
-        <p id="probe">Hover map for elevation/LOS</p>
+        <p id="map-source-active">Map source: local</p>
+        <p id="probe">Hover horizon line for bearing/angle/peak</p>
       </aside>
 
       <main class="map-wrap">
         <div id="map"></div>
-        <div class="timeline-wrap">
-          <input id="timeline" type="range" min="0" max="0" value="0" />
-          <canvas id="timeline-canvas" width="1000" height="52"></canvas>
-          <div id="time-label">No job</div>
-        </div>
       </main>
+
     </div>
 
     <script
@@ -63,6 +54,8 @@
       integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
       crossorigin=""
     ></script>
-    <script src="/static/app.js"></script>
+    <script src="https://unpkg.com/leaflet-image@0.4.0/leaflet-image.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
+    <script src="/static/app.js?v=20260220t"></script>
   </body>
-  </html>
+</html>
