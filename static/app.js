@@ -645,6 +645,30 @@ function drawProfileChartOnCanvas(canvas, profile) {
     ctx.fillText(`${v.toFixed(0)}m`, 8, yy + 4);
   }
 
+  const xTickCount = 6;
+  ctx.textAlign = "center";
+  for (let i = 0; i <= xTickCount; i += 1) {
+    const xKm = (xMax * i) / xTickCount;
+    const xx = sx(xKm);
+
+    ctx.strokeStyle = "#3a4350";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(xx, padding.top);
+    ctx.lineTo(xx, h - padding.bottom);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#b8c1cd";
+    ctx.beginPath();
+    ctx.moveTo(xx, h - padding.bottom);
+    ctx.lineTo(xx, h - padding.bottom + 4);
+    ctx.stroke();
+
+    const label = xMax < 10 ? xKm.toFixed(1) : xKm.toFixed(0);
+    ctx.fillText(label, xx, h - padding.bottom + 16);
+  }
+  ctx.textAlign = "start";
+
   ctx.beginPath();
   samples.forEach((s, i) => {
     const x = sx(s.distance_m / 1000);
